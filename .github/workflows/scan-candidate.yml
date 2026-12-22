@@ -1,0 +1,35 @@
+# Informational only: not a required check and it holds no secrets.
+#
+# The personal-data scan (scan-trusted.yml) always runs the scanner from the
+# base branch, so a pull request that changes the scanner is judged by the old
+# scanner. This job runs the pull request's own copy of the scanner against its
+# built-in self-check, so a reviewer can see whether the new version still
+# passes before merging it.
+name: scan-candidate
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "ci/**"
+      - ".ci/**"
+permissions: {}
+concurrency:
+  group: scan-candidate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  scanner-candidate-selftest:
+    name: scanner-candidate-selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the scanner self-check from this pull request
+        run: |
+          set -euo pipefail
+          ci/scanner.sh --selftest
