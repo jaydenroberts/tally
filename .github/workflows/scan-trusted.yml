@@ -1,0 +1,113 @@
+# Any change to this file needs a security review before merge.
+#
+# Runs on pull_request_target so the workflow file, the scanner and the pattern
+# action all come from the base branch. The pull request is checked out as data
+# under pr-data/ and is never executed, sourced, or used as configuration:
+# nothing under pr-data/ may be run or loaded.
+name: scan-trusted
+on:
+  pull_request_target:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: scan-trusted-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  personal-data-scan-trusted:
+    name: personal-data-scan-trusted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # First, before any checkout and before the pattern step. The pattern
+      # secret must never reach a job that scans a fork: the log of a public
+      # repository is public, and findings print the file and line that matched.
+      # No job-level "if": a skipped job counts as a pass for a required check.
+      # A missing or empty head repository is treated as a fork.
+      - name: Refuse pull requests from forks
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HEAD_REPO:-}" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "::error::Pull requests from forks are not scanned automatically. The maintainer re-pushes them to a branch in this repository."
+            exit 1
+          fi
+
+      - name: Check out the scanner and tooling (tip of the base branch, trusted)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Check out the pull request as data (merge result, never executed)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: pr-data
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm the merge ref is current
+        working-directory: pr-data
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 2
+          if [ "$(git rev-parse HEAD^2)" != "$HEAD_SHA" ]; then
+            echo "::error::The merge ref is not current. Re-run this check."
+            exit 1
+          fi
+
+      - name: Set up scan patterns (action taken from the base checkout)
+        id: patterns
+        uses: ./trusted/.github/actions/scan-patterns
+        with:
+          patterns-b64: ${{ secrets.SCAN_PATTERNS_B64 }}
+
+      # Two scans, because they answer different questions and a PR can fail
+      # either one independently.
+      #
+      # 1. DIFF: "is what this PR adds clean". Enumerates base..head and reads
+      #    each commit's post-image. The enumeration passes -c to diff-tree;
+      #    without it, diff-tree emits nothing for a merge commit.
+      - name: Personal-data scan, diff (base..head)
+        working-directory: pr-data
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PATTERN_DIR: ${{ steps.patterns.outputs.pattern-dir }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]] || exit 2
+          printf '%s %s %s\n' "$BASE_SHA" "$HEAD_SHA" "refs/pull/$PR_NUMBER/merge" \
+            | "$GITHUB_WORKSPACE/trusted/ci/scanner.sh" --ci --prereceive
+
+      # 2. TREE: "is the result clean". A diff cannot see content that is present
+      #    but unchanged, so a PR that reintroduces a file from old history passes
+      #    the diff scan while shipping a dirty tree. This step reads every blob
+      #    in the merged result.
+      - name: Personal-data scan, full tree of the merge result
+        working-directory: pr-data
+        env:
+          PATTERN_DIR: ${{ steps.patterns.outputs.pattern-dir }}
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/trusted/ci/scanner.sh" --ci --tree HEAD
+
+      - name: Flag changes to the scanner, workflows or patterns
+        working-directory: pr-data
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          n=$(git diff --name-only -z "$BASE_SHA" "$HEAD_SHA" -- .github ci .ci | tr -cd '\0' | wc -c)
+          if [ "$n" -gt 0 ]; then
+            echo "::warning::This pull request changes scanner, workflow or pattern files ($n). It was checked by the scanner on main, not its own. Review those files by hand."
+          fi
