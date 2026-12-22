@@ -21,6 +21,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Trivy reads these files from the checkout without being told to, so a
+      # pull request could add or edit one to hide a finding from the scan.
+      # Fail when any of them differs from the base branch (none exist today).
+      # This guard is a speed bump, not a lock: a pull request can also edit
+      # this workflow file. The publish-time image scan is the backstop.
+      - name: Refuse changes to trivy configuration or ignore files
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "$BASE_REF"
+          bad=0
+          for f in trivy.yaml trivy.yml .trivyignore .trivyignore.yaml .trivyignore.gate; do
+            if [ -e "$f" ] || git cat-file -e "FETCH_HEAD:$f" 2>/dev/null; then
+              if ! git diff --quiet FETCH_HEAD -- "$f"; then
+                echo "::error::$f differs from the base branch. Changes to scan configuration need a maintainer review."
+                bad=1
+              fi
+            fi
+          done
+          exit "$bad"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
